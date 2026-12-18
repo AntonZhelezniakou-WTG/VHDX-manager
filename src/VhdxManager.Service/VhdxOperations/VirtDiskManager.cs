@@ -119,6 +119,17 @@ public sealed class VirtDiskManager(ILogger<VirtDiskManager> logger) : IVirtDisk
 				logger.LogError(
 					"CreateVirtualDisk failed: {ErrorCode} ({ErrorMessage})",
 						(uint)result, new Win32Exception((int)result).Message);
+
+				if (result is WIN32_ERROR.ERROR_SHARING_VIOLATION)
+				{
+					throw new Win32Exception(
+						(int)result,
+						$"CreateVirtualDisk failed for '{childVhdxPath}': parent VHDX " +
+						$"'{parentVhdxPath}' is locked by another process " +
+						"(it is most likely currently attached/mounted). " +
+						"Detach the parent before creating a differencing child.");
+				}
+
 				throw new Win32Exception((int)result, $"CreateVirtualDisk failed for '{childVhdxPath}'");
 			}
 

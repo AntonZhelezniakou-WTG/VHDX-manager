@@ -145,6 +145,35 @@ public sealed class VhdxGrpcService(
 		if (!File.Exists(request.ParentVhdxPath))
 		{ await EmitFinal(responseStream, new CreateChildReply { Success = false, ErrorMessage = $"Parent VHDX not found: {request.ParentVhdxPath}" }, ct); return; }
 
+		// CreateVirtualDisk(VERSION_2 differencing) opens the parent to read its
+		// metadata and parent locator. If the parent is currently attached/mounted
+		// the Windows storage stack holds it with sharing that excludes our read,
+		// and we'd otherwise return the cryptic raw Win32 "CreateVirtualDisk
+		// failed: 32 (sharing violation)" to the user. Surface a clear, actionable
+		// message instead.
+		try
+		{
+			var parentInfo = await virtDiskManager.GetInfoAsync(request.ParentVhdxPath, ct);
+			if (parentInfo.IsAttached)
+			{
+				await EmitFinal(responseStream, new CreateChildReply
+				{
+					Success = false,
+					ErrorMessage =
+						$"Parent VHDX '{request.ParentVhdxPath}' is currently attached/mounted. " +
+						$"Detach it first (e.g. `vhdx unmount {request.ParentVhdxPath}`) " +
+						"before creating a differencing child.",
+				}, ct);
+				return;
+			}
+		}
+		catch (Exception ex)
+		{
+			// GetInfoAsync failing is non-fatal here — fall through and let the
+			// real CreateVirtualDisk call produce the authoritative error.
+			logger.LogDebug(ex, "GetInfoAsync probe of parent {ParentPath} failed; continuing", request.ParentVhdxPath);
+		}
+
 		try
 		{
 			var sw = Stopwatch.StartNew();
