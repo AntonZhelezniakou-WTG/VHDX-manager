@@ -1,0 +1,211 @@
+name: Release
+
+# Build, sign, and publish a GitHub Release containing the signed MSI installer.
+#
+# Triggers
+# ────────
+#   • Push of a tag matching v*.*.* (e.g. v1.0.0, v0.2.0, v1.0.0.5)
+#         → Published release named "VhdxManager <version>", MSI attached,
+#           release notes auto-generated from PRs/commits since the previous tag.
+#   • workflow_dispatch (manual run from the Actions tab)
+#         → Draft release at the same tag, so a maintainer can review the asset
+#           before clicking "Publish release". Useful for dry-running the pipeline.
+#
+# Signing
+# ───────
+# Two repository secrets enable Authenticode signing of the produced MSI:
+#   • CODESIGN_PFX_BASE64   — base64-encoded contents of the .pfx file
+#                             (the same file the SignMsi target in the wixproj uses).
+#                             Generate with: [Convert]::ToBase64String([IO.File]::ReadAllBytes('cert.pfx'))
+#   • CODESIGN_PFX_PASSWORD — password for that .pfx
+#
+# When both secrets are absent the MSI is built unsigned (Windows shows
+# "Unknown publisher" in the UAC prompt, but installation still works).
+# The wixproj's SignMsi target is gated by Condition="Exists('$(DevCertPath)')",
+# so no extra logic is needed inside the .wixproj — we just don't materialize
+# the file when the secret is missing.
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to release (e.g. 1.0.0). Must be SemVer X.Y.Z[.W].'
+        required: true
+        type: string
+
+permissions:
+  contents: write    # required for softprops/action-gh-release to create/upload release
+
+# Cancel an in-progress release if a new tag/dispatch lands for the same ref —
+# prevents two parallel runs racing on the same release object.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, sign, and release MSI
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          # softprops/action-gh-release uses the local git history to derive
+          # auto-generated release notes; deep fetch ensures the previous tag is
+          # reachable for the diff range.
+          fetch-depth: 0
+
+      - name: Resolve version + tag
+        id: ver
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_EVENT_NAME -eq 'workflow_dispatch') {
+            $version = '${{ inputs.version }}'.Trim()
+          } else {
+            # Tag refs arrive as refs/tags/vX.Y.Z; github.ref_name is just 'vX.Y.Z'.
+            $version = ('${{ github.ref_name }}' -replace '^v','').Trim()
+          }
+          if ($version -notmatch '^\d+\.\d+\.\d+(\.\d+)?$') {
+            throw "Version '$version' is not a valid Major.Minor.Patch[.Revision]."
+          }
+          "version=$version" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "tag=v$version"    | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Releasing version: $version (tag v$version)"
+
+      - name: Setup .NET 10
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '10.0.x'
+
+      - name: Restore
+        run: dotnet restore VhdxManager.slnx
+
+      - name: Build (Release)
+        run: dotnet build VhdxManager.slnx --no-restore --configuration Release /p:Version=${{ steps.ver.outputs.version }}
+
+      - name: Unit tests (skip E2E + Integration — they require admin / Hyper-V)
+        run: |
+          dotnet test VhdxManager.slnx --no-build --configuration Release `
+            --filter "Category!=E2E&Category!=E2E-Smoke&Category!=Integration" `
+            --logger "console;verbosity=normal"
+
+      - name: Publish Service (self-contained win-x64)
+        run: |
+          dotnet publish src/VhdxManager.Service/VhdxManager.Service.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o publish/service `
+            /p:Version=${{ steps.ver.outputs.version }}
+
+      - name: Publish CLI (self-contained win-x64)
+        run: |
+          dotnet publish src/VhdxManager.Cli/VhdxManager.Cli.csproj `
+            -c Release -r win-x64 --self-contained true `
+            -o publish/cli `
+            /p:Version=${{ steps.ver.outputs.version }}
+
+      - name: Materialize code-signing certificate (if secret available)
+        id: cert
+        shell: pwsh
+        env:
+          PFX_B64: ${{ secrets.CODESIGN_PFX_BASE64 }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:PFX_B64)) {
+            Write-Host '::notice::CODESIGN_PFX_BASE64 secret not set — MSI will be built unsigned.'
+            "pfx-path=" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+            exit 0
+          }
+          # Drop the PFX next to the wixproj where the SignMsi target's default
+          # DevCertPath looks for it (installer/dev-cert.pfx). The CI cert
+          # replaces the dev-only file with no extra build-arg plumbing.
+          $pfxPath = Join-Path $PWD 'installer/release-cert.pfx'
+          [IO.File]::WriteAllBytes($pfxPath, [Convert]::FromBase64String($env:PFX_B64))
+          "pfx-path=$pfxPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Signing certificate written to $pfxPath"
+
+      - name: Build MSI
+        shell: pwsh
+        env:
+          PFX_PWD: ${{ secrets.CODESIGN_PFX_PASSWORD }}
+        run: |
+          $msbuildArgs = @(
+            'installer/VhdxManager.Installer.wixproj',
+            '-c', 'Release',
+            "/p:Version=${{ steps.ver.outputs.version }}"
+          )
+          $pfx = '${{ steps.cert.outputs.pfx-path }}'
+          if (-not [string]::IsNullOrWhiteSpace($pfx)) {
+            $msbuildArgs += "/p:DevCertPath=$pfx"
+            $msbuildArgs += "/p:DevCertPassword=$env:PFX_PWD"
+            Write-Host "Building signed MSI"
+          } else {
+            Write-Host "Building unsigned MSI"
+          }
+          dotnet build @msbuildArgs
+          if ($LASTEXITCODE -ne 0) { throw "MSI build failed (exit $LASTEXITCODE)." }
+
+      - name: Locate MSI + compute SHA256
+        id: msi
+        shell: pwsh
+        run: |
+          $msi = "installer/bin/Release/VhdxManager-${{ steps.ver.outputs.version }}.msi"
+          if (-not (Test-Path $msi)) {
+            throw "Expected MSI at '$msi' but it does not exist. Check the WiX build output above."
+          }
+          $sha = (Get-FileHash -LiteralPath $msi -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = "$msi.sha256"
+          # Format: "<sha256>  <filename>" — same shape as `sha256sum` produces.
+          "$sha  $(Split-Path -Leaf $msi)" | Out-File -FilePath $shaPath -Encoding ascii -NoNewline
+          "msi-path=$msi"        | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msi-sha256=$sha"      | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          "msi-sha-path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "MSI:    $msi"
+          Write-Host "SHA256: $sha"
+
+      - name: Upload MSI workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: VhdxManager-${{ steps.ver.outputs.version }}
+          path: |
+            ${{ steps.msi.outputs.msi-path }}
+            ${{ steps.msi.outputs.msi-sha-path }}
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: VhdxManager ${{ steps.ver.outputs.version }}
+          # Manual runs land as drafts so the maintainer reviews before publishing;
+          # tag pushes go straight to a published release.
+          draft: ${{ github.event_name == 'workflow_dispatch' }}
+          generate_release_notes: true
+          body: |
+            ## VhdxManager ${{ steps.ver.outputs.version }}
+
+            **SHA256:** `${{ steps.msi.outputs.msi-sha256 }}`
+
+            ### Install
+
+            ```powershell
+            # Silent (requires elevation)
+            msiexec /i VhdxManager-${{ steps.ver.outputs.version }}.msi /qn
+
+            # Interactive
+            msiexec /i VhdxManager-${{ steps.ver.outputs.version }}.msi
+            ```
+
+            ### Verify
+
+            ```powershell
+            (Get-FileHash VhdxManager-${{ steps.ver.outputs.version }}.msi -Algorithm SHA256).Hash
+            # → ${{ steps.msi.outputs.msi-sha256 }}
+            ```
+          files: |
+            ${{ steps.msi.outputs.msi-path }}
+            ${{ steps.msi.outputs.msi-sha-path }}
+          fail_on_unmatched_files: true
